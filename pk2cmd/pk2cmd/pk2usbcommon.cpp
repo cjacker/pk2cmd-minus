@@ -642,6 +642,13 @@ bool CUsbhidioc::WriteReport(char OutputBuffer[], unsigned int nBytes)
 	return i;
 }
 
+// Discard unread replies, return their count
+
+int CUsbhidioc::DrainReports(void)
+{
+	return deviceHandle ? drainUSB(deviceHandle) : 0;
+}
+
 // Close the channel
 
 void CUsbhidioc::CloseReport(void)

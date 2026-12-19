@@ -69,7 +69,9 @@ int sendUSB(pickit_dev *d, byte *src, int len)
 	int	r, i;
 	bool	rescan = false;
 
-    if (pickit_mode == NORMAL_MODE)
+    if (deviceType == Pickit3)
+		rescan = false;		// PICkit3 doesn't use these commands, and its firmware image may contain these bytes
+	else if (pickit_mode == NORMAL_MODE)
 	{
 		if ((src[0] == ENTERBOOTLOADER) && (src[1] == END_OF_BFR))
 			rescan = true;
@@ -123,6 +125,18 @@ int sendUSB(pickit_dev *d, byte *src, int len)
 	}
 
 	return 1;
+}
+
+int drainUSB(pickit_dev *d)
+{
+	char	bfr[reqLen];
+	int	i;
+
+	for (i=0; i<1000; i++)
+		if (PICKIT_USB(read)(d, pickit_endpoint_in, bfr, reqLen, 200) <= 0)
+			break;
+
+	return i;
 }
 
 // A timeout in the driver read routine does not return 0 bytes, as it should.
@@ -398,11 +412,16 @@ pickit_dev *usbPickitOpen(int unitIndex, char *unitID)
                                 retData[31] != 'k' ||
                                 retData[32] != '3')
                             {
-                                printf("Incompatible PICkit3 firmware detected\n");
-                                printf("Please, upgrade the firmware using PICkit 3 Scripting Tool.\n");
-                                fflush(stdout);
-                                usb_close(deviceHandle);
-                                return NULL;
+                                // MPLAB application or bootloader. Leave the device open, so that
+                                // the scripting firmware can be downloaded with -D.
+                                if (verbose)
+                                {
+                                    printf("PICkit3 without scripting firmware detected\n");
+                                    fflush(stdout);
+                                }
+
+                                pickit_mode = NORMAL_MODE;
+                                pickit_firmware = 0;
                             }
                             else
                             {

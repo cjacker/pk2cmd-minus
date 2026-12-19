@@ -499,6 +499,22 @@ bool Ccmd_app::bootloadArg(int argc, _TCHAR* argv[])
 				_tcscat_s(tempString, argv[i+j]);
 				argv[i + j++] = (char *) "";
 			}
+			if (PicFuncs.type() == Pickit3)
+			{ // completely different bootloader than in PICkit 2
+				if (Pk2BootLoadFuncs.DownloadPK3(tempString, &PicFuncs, pk2UnitIndex))
+				{
+					printf("OS Update Successful. PICkit 3 Operating System is now v%d.%02d.%02d\n", PicFuncs.FirmwareVersion.major,
+						PicFuncs.FirmwareVersion.minor, PicFuncs.FirmwareVersion.dot);
+					ReturnCode = OPSUCCESS;
+				}
+				else
+				{
+					printf("PICkit 3 OS update failed.\n");
+					ReturnCode = OPFAILURE;
+				}
+				fflush(stdout);
+				return true; // download command found
+			}
 			ret = Pk2BootLoadFuncs.ReadHexAndDownload(tempString, &PicFuncs, pk2UnitIndex);
 			if (!ret)
 			{
@@ -2221,14 +2237,21 @@ bool Ccmd_app::findPICkit2(int unitIndex)
 			fflush(stdout);
 			ReturnCode = WRONG_OS;
 		} else if (PicFuncs.type() == Pickit3) {
-			if ((PicFuncs.FirmwareVersion.major >= PicFuncs.PK3_FW_MAJ_MIN)
-				&& (PicFuncs.FirmwareVersion.minor >= PicFuncs.PK3_FW_MNR_MIN)
-				&& (PicFuncs.FirmwareVersion.dot >= PicFuncs.PK3_FW_DOT_MIN))
+			int version = (PicFuncs.FirmwareVersion.major << 16) | (PicFuncs.FirmwareVersion.minor << 8)
+										| PicFuncs.FirmwareVersion.dot;
+			if (version >= ((PicFuncs.PK3_FW_MAJ_MIN << 16) | (PicFuncs.PK3_FW_MNR_MIN << 8) | PicFuncs.PK3_FW_DOT_MIN))
 			{
 				return true;
 			}
-			printf("PICkit 3 found with Operating System v%d.%02d.%02d\n", PicFuncs.FirmwareVersion.major,
+			if (PicFuncs.PK3_Mode == CPICkitFunctions::PK3_MODE_MPLAB)
+				printf("PICkit 3 found with MPLAB firmware, which pk2cmd can't use\n");
+			else if (PicFuncs.PK3_Mode == CPICkitFunctions::PK3_MODE_BOOTLOADER)
+				printf("PICkit 3 found in bootloader mode, without Operating System\n");
+			else
+				printf("PICkit 3 found with Operating System v%d.%02d.%02d\n", PicFuncs.FirmwareVersion.major,
 										PicFuncs.FirmwareVersion.minor, PicFuncs.FirmwareVersion.dot);
+			if (PicFuncs.PK3_OutOfSync)
+				printf("PICkit 3 communication is out of sync, unplug it and plug it back in\n");
 			printf("Use -D to download minimum required OS v%d.%02d.%02d or later\n", PicFuncs.PK3_FW_MAJ_MIN,
 										PicFuncs.PK3_FW_MNR_MIN, PicFuncs.PK3_FW_DOT_MIN);
 			fflush(stdout);
