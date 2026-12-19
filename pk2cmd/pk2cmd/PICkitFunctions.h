@@ -100,6 +100,9 @@ class CPICkitFunctions
 		  bool BL_WriteFWLoadedKey(void);
 		  bool BL_ReadFlash16(int address);
 		  bool BL_Reset(void);
+		  bool PK3_TestBootloader(void);
+		  bool PK3_SwitchToBootloader(void);
+		  bool PK3_WriteImage(unsigned char command, unsigned int wordAddress, const unsigned char *image, unsigned int length);
 		  void DelaySeconds(unsigned int seconds);
 		  bool UnitIDWrite(_TCHAR* unitID);
 		  bool UnitIDRead(_TCHAR* unitID);
@@ -182,6 +185,10 @@ class CPICkitFunctions
 		  enum FWCommands
 			 {
              FWCMD_GETVERSIONS_MPLAB          = 0x41,
+			 FWCMD_PK3_WRITE_OS               = 0x22,
+			 FWCMD_PK3_WRITE_BOOTLOADER       = 0x23,
+			 FWCMD_PK3_SWITCH_TO_BL           = 0x24,
+			 FWCMD_PK3_TEST_BOOTLOADER        = 0x2A,
 			 FWCMD_ENTER_BOOTLOADER           = 0x42,
 			 FWCMD_NO_OPERATION               = 0x5A,
 			 FWCMD_FIRMWARE_VERSION           = 0x76,
@@ -360,7 +367,13 @@ class CPICkitFunctions
               unsigned char minor;
               unsigned char dot; } PK3_AppVersion;
 
-        bool PK3_MPLAB_Mode = false;
+        enum PK3Mode {
+              PK3_MODE_UNKNOWN,     // no valid reply
+              PK3_MODE_SCRIPTING,   // scripting OS, the one pk2cmd needs
+              PK3_MODE_MPLAB,       // MPLAB application firmware
+              PK3_MODE_BOOTLOADER   // waiting for an OS to be downloaded
+        } PK3_Mode = PK3_MODE_UNKNOWN;
+        bool PK3_OutOfSync = false;   // unit must be re-plugged before a download
         PickitType_t type() const;
 
 		struct RdErr {

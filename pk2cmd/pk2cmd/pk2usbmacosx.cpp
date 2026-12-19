@@ -109,6 +109,9 @@ struct deviceRecord
 
 // Data
 
+#define	RECEIVE_QUEUE	256		// reports
+#define	RECEIVE_TIMEOUT	30.0	// seconds to wait for a report before giving up
+
 pickit_dev	*deviceHandle;
 char	PK2UnitIDString[32];
 
@@ -322,10 +325,16 @@ static void interrupt_report_callback_func(void *target,
 {
 	hidreport_t rep = (hidreport_t) target;
 
-	if (verbose && (rep->size_received != 0))
-		printf("Warning: previous report has not been read.\n");
+	// One pass of the run loop can deliver several reports, so queue them
+	if (result == kIOReturnSuccess && rep->queued < RECEIVE_QUEUE)
+	{
+		memcpy(rep->queue + rep->queued * rep->size, rep->buffer, rep->size);
+		rep->queued++;
+		rep->size_received = size;
+	}
+	else if (verbose)
+		printf("Warning: USB report lost.\n");
 
-	rep->size_received = size;
 	CFRunLoopStop(CFRunLoopGetCurrent());
 }
 
@@ -338,6 +347,7 @@ static void setup_notification(hidreport_t rep)
 	IOHIDDeviceInterface122 **devif;
 	devif = rep->intf;
 	rep->size_received = 0;
+	es = NULL;
 	r = (*devif)->open(devif, 0);
 	r = (*devif)->createAsyncPort(devif, &port);
 	r = (*devif)->createAsyncEventSource(devif, &es);
@@ -350,6 +360,7 @@ static void setup_notification(hidreport_t rep)
 		0
 		);
 	CFRunLoopAddSource(CFRunLoopGetCurrent(), es, kCFRunLoopDefaultMode);
+	rep->source = es;
 }
 
 /*
@@ -374,17 +385,25 @@ hidreport_t hidreport_open(int vendor_id, int product_id, int report_size, int u
 	if ((rep->buffer = (char *) malloc(report_size)) == NULL)
 		return NULL;
 
+	if ((rep->queue = (char *) malloc(report_size * RECEIVE_QUEUE)) == NULL)
+		return NULL;
+
+	rep->queued = 0;
 	rep->size = report_size;
 	rep->size_received = 0;
-	rep->timeout = 500;			// timeout in ms
+	rep->timeout = 10000;			// timeout in ms (same as libusb version)
 	setup_notification(rep);
 	return rep;
 }
 
 void hidreport_close(hidreport_t rep)
 {
+	if (rep->source)	// don't let a late report land in the freed buffer
+		CFRunLoopRemoveSource(CFRunLoopGetCurrent(), rep->source, kCFRunLoopDefaultMode);
+
 	(*rep->intf)->close(rep->intf);
 	free(rep->buffer);
+	free(rep->queue);
 	free(rep);
 	rep = NULL;
 }
@@ -393,21 +412,51 @@ int hidreport_send(hidreport_t rep, void *buf, int size)
 {
 	IOReturn	r;
 
-	rep->size_received = 0;
+	rep->queued = 0;
 	r = (*rep->intf)->setReport(rep->intf, kIOHIDReportTypeOutput, 1, buf, size,
 		rep->timeout, NULL, NULL, NULL);
 	return r;
 }
 
+static int receive_report(hidreport_t rep, void *buf, UInt32 *size, CFTimeInterval timeout)
+{
+	CFAbsoluteTime	deadline = CFAbsoluteTimeGetCurrent() + timeout;
+
+	while (rep->queued == 0)
+	{
+		CFTimeInterval	left = deadline - CFAbsoluteTimeGetCurrent();
+
+		if (left <= 0 ||
+			CFRunLoopRunInMode(kCFRunLoopDefaultMode, left, false) == kCFRunLoopRunFinished)
+		{
+			*size = 0;
+			return 1;
+		}
+	}
+
+	memcpy(buf, rep->queue, rep->size);
+	*size = rep->size;
+	rep->queued--;
+	memmove(rep->queue, rep->queue + rep->size, rep->queued * rep->size);
+	return 0;
+}
+
 int hidreport_receive(hidreport_t rep, void *buf, UInt32 *size)
 {
-	while (rep->size_received == 0)
-		CFRunLoopRun();
+	return receive_report(rep, buf, size, RECEIVE_TIMEOUT);
+}
 
-	memcpy(buf, rep->buffer, rep->size_received);
-	*size = rep->size_received;
-	rep->size_received = 0;
-	return 0;
+int drainUSB(pickit_dev *d)
+{
+	char	buf[REPORT_SIZE];
+	UInt32	size;
+	int	i;
+
+	for (i=0; i<1000; i++)
+		if (receive_report((hidreport_t) d, buf, &size, 0.2))
+			break;
+
+	return i;
 }
 
 // Send 64 byte block to PICkit2
@@ -418,7 +467,9 @@ int sendUSB(pickit_dev *d, byte *src, int len)
 	bool	rescan = false;
 	char	buf[REPORT_SIZE + 1];
 
-	if (pickit_mode == NORMAL_MODE)
+	if (deviceType == Pickit3)
+		rescan = false;		// PICkit3 doesn't use these commands, and its firmware image may contain these bytes
+	else if (pickit_mode == NORMAL_MODE)
 	{
 		if ((src[0] == ENTERBOOTLOADER) && (src[1] == END_OF_BFR))
 			rescan = true;
@@ -458,10 +509,18 @@ int sendUSB(pickit_dev *d, byte *src, int len)
 		fflush(usbFile);
 	}
 
-	hidreport_send((hidreport_t) d, buf, REPORT_SIZE);
+	r = hidreport_send((hidreport_t) d, buf, REPORT_SIZE);
 
 	if (rescan)		// Microchip code entered/exited bootloader,
 		deviceHandle = NULL;	// so reset the device handle
+
+	if (r != kIOReturnSuccess)
+	{
+		if (verbose)
+			printf("sendUSB() PICkit USB write failed, returned 0x%x\n", r);
+
+		return 0;
+	}
 
 	return 1;
 }
@@ -478,7 +537,8 @@ int recvUSB(pickit_dev *d, int len, byte *dest)
 	while (i < len)
 	{
 		bzero(buf, REPORT_SIZE + 1);
-		hidreport_receive((hidreport_t) d, buf, (UInt32 *) &size);
+		if (hidreport_receive((hidreport_t) d, buf, (UInt32 *) &size))
+			return 0;
 
 		for (j=0; j<size && i<len; j++)
 			dest[i++] = buf[j];

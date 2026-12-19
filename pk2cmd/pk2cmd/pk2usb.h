@@ -64,7 +64,10 @@ struct hidreport {
 	char	*buffer;
  	int	size;
  	int	size_received;
+	char	*queue;			// received reports, oldest first
+	int	queued;
  	int	timeout;
+	CFRunLoopSourceRef	source;
 };
 
 typedef struct hidreport pickit_dev;
@@ -152,6 +155,8 @@ typedef enum {
 } PickitType_t;
 extern PickitType_t deviceType;
 
+int drainUSB(pickit_dev *d);	// discard replies until the unit is quiet, return their count
+
 extern bool	verbose;
 extern int	pickit_interface;
 extern int	pickit_mode;
@@ -171,6 +176,7 @@ public:
     bool ReadReport (char *);
     bool WriteReport(char *, unsigned int);
     void CloseReport();
+    int DrainReports();
 
 protected:
     char m_UnitID[32];

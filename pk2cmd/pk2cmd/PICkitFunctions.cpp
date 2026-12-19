@@ -2753,6 +2753,8 @@ bool CPICkitFunctions::DetectPICkit2Device(int unitNumber, bool readFWVer)
     unsigned char  Usb_read_array[BUF_SIZE];
 	
 	// is there a device with this index?
+	PK3_Mode = PK3_MODE_UNKNOWN;
+	PK3_OutOfSync = false;
 	if (!m_Driver.FindTheHID(unitNumber))
 	{ // no
 		return false;
@@ -2795,21 +2797,44 @@ bool CPICkitFunctions::DetectPICkit2Device(int unitNumber, bool readFWVer)
         if (result)
         {
             result = m_Driver.ReadReport((char *)Usb_read_array);
+            // Skip leftover replies, if an earlier run was interrupted
+            for (int i = 0; result && (Usb_read_array[0] != FWCMD_GETVERSIONS_MPLAB) && (i < 64); i++)
+                result = m_Driver.ReadReport((char *)Usb_read_array);
             if (result)
             {
-                FirmwareVersion.major = Usb_read_array[33];
-                FirmwareVersion.minor = Usb_read_array[34];
-                FirmwareVersion.dot = Usb_read_array[35];
+                // Only the scripting OS has the 'Pk3' key and a version number following it
+                bool scripting = (Usb_read_array[30] == 'P') && (Usb_read_array[31] == 'k') && (Usb_read_array[32] == '3');
+                FirmwareVersion.major = scripting ? Usb_read_array[33] : 0;
+                FirmwareVersion.minor = scripting ? Usb_read_array[34] : 0;
+                FirmwareVersion.dot = scripting ? Usb_read_array[35] : 0;
 
-                PK3_OSVersion.type = Usb_read_array[7];
-                PK3_OSVersion.major = Usb_read_array[8];
-                PK3_OSVersion.minor = Usb_read_array[9];
-                PK3_OSVersion.dot = Usb_read_array[10];
+                if (scripting)
+                    PK3_Mode = PK3_MODE_SCRIPTING;
+                else if ((Usb_read_array[0] != FWCMD_GETVERSIONS_MPLAB) || (Usb_read_array[1] != 0)
+                    || (Usb_read_array[4] != 0) || (Usb_read_array[5] != 0))
+                    PK3_Mode = PK3_MODE_UNKNOWN;
+                else if (Usb_read_array[10] == 0x99)
+                    PK3_Mode = PK3_MODE_BOOTLOADER;
+                else
+                    PK3_Mode = PK3_MODE_MPLAB;
+#ifndef WIN32
+                // There should be only one reply. If an invalid message length was sent earlier
+                // (as PICkit 2 commands do), the unit still waits for the rest of that message.
+                // It then takes also padding and length bytes as data, and replies to each word.
+                // A firmware image would be written incorrectly in that state.
+                if (!scripting)
+                    PK3_OutOfSync = (m_Driver.DrainReports() > 0);
+#endif
 
-                PK3_AppVersion.type = Usb_read_array[12];
-                PK3_AppVersion.major = Usb_read_array[12];
-                PK3_AppVersion.minor = Usb_read_array[13];
-                PK3_AppVersion.dot = Usb_read_array[14];
+                PK3_OSVersion.type = Usb_read_array[6];
+                PK3_OSVersion.major = Usb_read_array[7];
+                PK3_OSVersion.minor = Usb_read_array[8];
+                PK3_OSVersion.dot = Usb_read_array[9];
+
+                PK3_AppVersion.type = Usb_read_array[10];
+                PK3_AppVersion.major = Usb_read_array[11];
+                PK3_AppVersion.minor = Usb_read_array[12];
+                PK3_AppVersion.dot = Usb_read_array[13];
             }
         }
         else
@@ -3454,6 +3479,128 @@ bool CPICkitFunctions::BL_Reset(void)
 
     return writeUSB(commandArray, 1);
 
+}
+
+// PICkit 3 firmware update. The protocol is the one used by the Microchip PICkit 3
+// Programmer application (PK3Helpers.cs).
+
+bool CPICkitFunctions::PK3_TestBootloader(void)
+{
+    unsigned char commandArray[2] = {FWCMD_PK3_TEST_BOOTLOADER, 0};
+
+    return writeUSB(commandArray, 2) && readUSB()
+        && (Usb_read_array[0] == FWCMD_PK3_TEST_BOOTLOADER) && (Usb_read_array[1] == 0)
+        && (Usb_read_array[2] == 0x99);
+}
+
+bool CPICkitFunctions::PK3_SwitchToBootloader(void)
+{
+    unsigned char commandArray[2] = {FWCMD_PK3_SWITCH_TO_BL, 0};
+
+    return writeUSB(commandArray, 2) && readUSB()
+        && (Usb_read_array[0] == FWCMD_PK3_SWITCH_TO_BL) && (Usb_read_array[1] == 0)
+        && (Usb_read_array[2] == 0x99);
+}
+
+// Send a firmware image: 3 bytes per PIC24 instruction, whole rows.
+// The unit programs itself and restarts after the last report.
+bool CPICkitFunctions::PK3_WriteImage(unsigned char command, unsigned int wordAddress,
+    const unsigned char *image, unsigned int length)
+{
+    unsigned char report[64];
+    unsigned int i, offset, total;
+    unsigned int checksum = 0;
+
+    // Header: command, word address, image length. The message length is always
+    // in the last 4 bytes of the first report of a message.
+    memset(report, 0x5B, sizeof(report));
+    report[0] = command;
+    report[1] = 0;
+    for (i = 0; i < 4; i++)
+    {
+        report[2 + i] = (unsigned char)(wordAddress >> (8 * i));
+        report[6 + i] = (unsigned char)(length >> (8 * i));
+        report[60 + i] = (unsigned char)(10U >> (8 * i));
+    }
+    if (!writeUSB(report, 64) || !readUSB())
+    {
+        printf("PICkit 3 did not respond to the write command.\n");
+        return false;
+    }
+    if ((Usb_read_array[0] != command) || (Usb_read_array[1] != 0))
+    {
+        printf("Unexpected response to the PICkit 3 write command.\n");
+        return false;
+    }
+    // The status follows the command echo. 0x3F = still working, and then
+    // the next report has only the status.
+    i = 2;
+    while ((Usb_read_array[i] == 0x3F) && (Usb_read_array[i + 1] == 0))
+    {
+        i = 0;
+        if (!readUSB())
+        {
+            printf("PICkit 3 stopped responding.\n");
+            return false;
+        }
+    }
+    if ((Usb_read_array[i] != 0) || (Usb_read_array[i + 1] != 0))
+    {
+        printf("PICkit 3 rejected the write command (status %02X %02X).\n", Usb_read_array[i], Usb_read_array[i + 1]);
+        return false;
+    }
+
+    // Image, with the message length inserted at 60, and the checksum at the end
+    for (i = 0; i < length; i += 2)
+        checksum += (image[i] << 8) | ((i + 1 < length) ? image[i + 1] : 0);
+    checksum = ~checksum + 1;
+
+    total = ((length + 4 + 2 + 63) / 64) * 64;
+    for (offset = 0; offset < total; offset += 64)
+    {
+        for (i = 0; i < 64; i++)
+        {
+            unsigned int pos = offset + i;
+
+            if ((pos >= 60) && (pos < 64))
+                report[i] = (unsigned char)((length + 2) >> (8 * (pos - 60)));
+            else
+            {
+                if (pos >= 64)
+                    pos -= 4;
+                if (pos < length)
+                    report[i] = image[pos];
+                else if (pos < length + 2)
+                    report[i] = (unsigned char)(checksum >> (8 * (pos - length)));
+                else
+                    report[i] = 0x5B;
+            }
+        }
+        if (!writeUSB(report, 64))
+        {
+            printf("\nUSB write failed at %u of %u bytes.\n", offset, total);
+            return false;
+        }
+        if ((offset % 4096) == 0)
+        {
+            printf("\r%3u%%", offset * 100 / total);
+            fflush(stdout);
+        }
+    }
+    printf("\r100%%\n");
+    fflush(stdout);
+
+    if (!readUSB())
+    {
+        printf("No acknowledgement from PICkit 3.\n");
+        return false;
+    }
+    if ((Usb_read_array[0] != 0) || (Usb_read_array[1] != 0))
+    {
+        printf("PICkit 3 reported a write error (status %02X %02X).\n", Usb_read_array[0], Usb_read_array[1]);
+        return false;
+    }
+    return true;
 }
 
 bool CPICkitFunctions::UnitIDWrite(_TCHAR* unitID)

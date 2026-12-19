@@ -226,6 +226,217 @@ bool Pk2BootLoader::ReadHexAndVerify(_TCHAR* fileName, CPICkitFunctions* picFunc
 
 }
 
+// PICkit 3 firmware layout, as hex file byte addresses. (2 per PIC24 address unit)
+#define PK3_OS_START	0x01000
+#define PK3_BL_START	0x1E000
+#define PK3_FLASH_END	0x56000		// PIC24FJ256GB106
+#define PK3_ROW_BYTES	192			// 64 instructions, 3 bytes each
+#define PK3_BL_FILE		"PK3BLV011405.hex"
+
+// Find a file as given, or else next to the OS file or in the install directory
+bool Pk2BootLoader::OpenPK3File(const std::string& fileName, const std::string& osFileName, std::string& path)
+{
+	std::string dir;
+	size_t slash = osFileName.find_last_of("/\\");
+
+	if (slash != std::string::npos)
+		dir = osFileName.substr(0, slash + 1);
+
+	const std::string candidates[] = {fileName, dir + fileName, dir + "../release/" + fileName,
+		"/usr/share/pk2/" + fileName};
+
+	for (int i = 0; i < 4; i++)
+	{
+		FILE *f = fopen(candidates[i].c_str(), "rb");
+		if (f != NULL)
+		{
+			fclose(f);
+			path = candidates[i];
+			return true;
+		}
+	}
+	return false;
+}
+
+// Read a firmware hex file, which must start at 'start' and stay below 'end'
+bool Pk2BootLoader::ReadPK3Hex(const std::string& path, unsigned int start, unsigned int end, PK3Image& image)
+{
+	char line[600];
+	std::vector<unsigned char> flash(end - start, 0xFF);
+	unsigned int segment = 0, first = end, last = 0;
+	bool ok = true, eof = false;
+	FILE *f = fopen(path.c_str(), "rb");
+
+	if (f == NULL)
+		return false;
+
+	while (ok && !eof && (fgets(line, sizeof(line), f) != NULL))
+	{
+		if (line[0] != ':')
+			continue;
+
+		int length = (int)strcspn(line, "\r\n");
+		int count = (length >= 11) ? ParseHex(&line[1], 2) : 0;
+
+		if ((length != 11 + 2 * count) || ((int)strspn(&line[1], "0123456789ABCDEFabcdef") != length - 1))
+		{
+			ok = false;
+			break;
+		}
+
+		unsigned char sum = 0;
+		for (int i = 1; i < length; i += 2)
+			sum += (unsigned char)ParseHex(&line[i], 2);
+
+		int type = ParseHex(&line[7], 2);
+		if ((sum != 0) || (((type == 2) || (type == 4)) && (count != 2)))
+			ok = false;
+		else if (type == 0)
+		{
+			unsigned int address = segment + ParseHex(&line[3], 4);
+			if ((address < start) || (address + count > end))
+				ok = false;
+			else if (count > 0)
+			{
+				for (int i = 0; i < count; i++)
+					flash[address - start + i] = (unsigned char)ParseHex(&line[9 + 2 * i], 2);
+				if (address < first)
+					first = address;
+				if (address + count > last)
+					last = address + count;
+			}
+		}
+		else if (type == 1)
+			eof = true;
+		else if (type == 2)
+			segment = (unsigned int)ParseHex(&line[9], 4) << 4;
+		else if (type == 4)
+			segment = (unsigned int)ParseHex(&line[9], 4) << 16;
+	}
+	fclose(f);
+
+	if (!ok || !eof || (first != start))
+	{
+		printf("%s is not a valid PICkit 3 firmware file for this operation.\n", path.c_str());
+		return false;
+	}
+
+	// Drop the phantom byte of each instruction, and fill up the last row
+	image.wordAddress = start / 2;
+	image.data.clear();
+	for (unsigned int i = 0; i < last - start; i += 4)
+		for (unsigned int j = 0; j < 3; j++)
+			image.data.push_back(flash[i + j]);
+	while (image.data.size() % PK3_ROW_BYTES)
+		image.data.push_back(0);
+
+	return true;
+}
+
+// Wait for the unit to restart in the given mode
+bool Pk2BootLoader::WaitForPK3(CPICkitFunctions* picFuncs, int unitIndex, int mode)
+{
+	picFuncs->ClosePICkit2Device();
+	Sleep(2000);
+
+	for (int i = 0; i < 40; i++)
+	{
+		if (picFuncs->DetectPICkit2Device(unitIndex, true) && (picFuncs->type() == Pickit3)
+			&& (picFuncs->PK3_Mode == mode) && !picFuncs->PK3_OutOfSync)
+			return true;
+
+		picFuncs->ClosePICkit2Device();
+		Sleep(500);
+	}
+	return false;
+}
+
+bool Pk2BootLoader::DownloadPK3(_TCHAR* fileName, CPICkitFunctions* picFuncs, int unitIndex)
+{
+#ifdef WIN32
+	// The Windows USB read can't report a timeout, which makes this unsafe.
+	printf("Use the PICkit 3 Programmer application to update the PICkit 3 OS on Windows.\n");
+	return false;
+#else
+	std::string osPath, blPath;
+	PK3Image os, bl;
+
+	// Check everything before touching the unit
+	if (!OpenPK3File(fileName, fileName, osPath))
+	{
+		printf("Error opening hex file %s\n", fileName);
+		return false;
+	}
+	if (!ReadPK3Hex(osPath, PK3_OS_START, PK3_BL_START, os))
+		return false;
+
+	if (picFuncs->PK3_OutOfSync)
+	{
+		printf("PICkit 3 communication is out of sync, nothing was written.\n");
+		printf("Unplug the PICkit 3, plug it back in, and try again.\n");
+		return false;
+	}
+
+	if (picFuncs->PK3_Mode == CPICkitFunctions::PK3_MODE_MPLAB)
+	{
+		// MPLAB firmware can't load the scripting OS directly, only a bootloader
+		if (!OpenPK3File(PK3_BL_FILE, fileName, blPath))
+		{
+			printf("%s is needed to replace the MPLAB firmware.\n", PK3_BL_FILE);
+			printf("Copy it to the same directory with the OS file.\n");
+			return false;
+		}
+		if (!ReadPK3Hex(blPath, PK3_BL_START, PK3_FLASH_END, bl))
+			return false;
+
+		printf("Downloading PICkit 3 bootloader (%s)...\n", blPath.c_str());
+		fflush(stdout);
+		if (!picFuncs->PK3_WriteImage(CPICkitFunctions::FWCMD_PK3_WRITE_BOOTLOADER, bl.wordAddress,
+			&bl.data[0], (unsigned int)bl.data.size()))
+			return false;
+	}
+	else if (picFuncs->PK3_Mode == CPICkitFunctions::PK3_MODE_SCRIPTING)
+	{
+		if (!picFuncs->PK3_TestBootloader() || !picFuncs->PK3_SwitchToBootloader())
+		{
+			printf("No bootloader found on PICkit 3.\n");
+			return false;
+		}
+	}
+	else if (picFuncs->PK3_Mode != CPICkitFunctions::PK3_MODE_BOOTLOADER)
+	{
+		printf("PICkit 3 firmware not recognized.\n");
+		return false;
+	}
+
+	if (picFuncs->PK3_Mode != CPICkitFunctions::PK3_MODE_BOOTLOADER)
+	{
+		printf("Waiting for PICkit 3 bootloader...\n");
+		fflush(stdout);
+		if (!WaitForPK3(picFuncs, unitIndex, CPICkitFunctions::PK3_MODE_BOOTLOADER))
+		{
+			printf("PICkit 3 did not restart in bootloader mode.\n");
+			return false;
+		}
+	}
+
+	printf("Downloading PICkit 3 OS (%s)...\n", osPath.c_str());
+	fflush(stdout);
+	if (!picFuncs->PK3_WriteImage(CPICkitFunctions::FWCMD_PK3_WRITE_OS, os.wordAddress,
+		&os.data[0], (unsigned int)os.data.size()))
+		return false;
+
+	printf("Waiting for PICkit 3 to restart...\n");
+	fflush(stdout);
+	if (!WaitForPK3(picFuncs, unitIndex, CPICkitFunctions::PK3_MODE_SCRIPTING))
+	{
+		printf("PICkit 3 did not restart with the new OS.\n");
+		return false;
+	}
+	return true;
+#endif
+}
+
 int Pk2BootLoader::ParseHex(_TCHAR* characters, int length)
 {
 	int integer = 0;
