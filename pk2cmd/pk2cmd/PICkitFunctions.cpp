@@ -2797,8 +2797,10 @@ bool CPICkitFunctions::DetectPICkit2Device(int unitNumber, bool readFWVer)
         if (result)
         {
             result = m_Driver.ReadReport((char *)Usb_read_array);
-            // Skip leftover replies, if an earlier run was interrupted
-            for (int i = 0; result && (Usb_read_array[0] != FWCMD_GETVERSIONS_MPLAB) && (i < 64); i++)
+            // Skip leftover replies, if an earlier run was interrupted.
+            // The scripting OS has the 'Pk3' key, but doesn't echo the command.
+            for (int i = 0; result && (Usb_read_array[0] != FWCMD_GETVERSIONS_MPLAB)
+                && memcmp(&Usb_read_array[30], "Pk3", 3) && (i < 64); i++)
                 result = m_Driver.ReadReport((char *)Usb_read_array);
             if (result)
             {
