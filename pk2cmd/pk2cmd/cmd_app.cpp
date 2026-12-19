@@ -1077,6 +1077,46 @@ bool Ccmd_app::checkArgsForBlankCheck(int argc, _TCHAR* argv[])
 	return !(blankCheck && contradication);
 }
 
+bool Ccmd_app::checkTargetPresent(int argc, _TCHAR* argv[])
+{	// returns false if a command needs the target device, but it doesn't respond.
+
+	// Without this, reading with no device connected "succeeds" with all memory as zeros.
+	unsigned int expectedID = PicFuncs.DevFile.PartsList[PicFuncs.ActivePart].DeviceID;
+	unsigned int noDeviceID = PicFuncs.DevFile.Families[PicFuncs.ActiveFamily].DeviceIDMask
+								& PicFuncs.DevFile.Families[PicFuncs.ActiveFamily].BlankValue;
+	bool needed = false;
+
+	for (int i = 1; i < argc; i++)
+	{
+		// -C, -E, -G, -M, -Y
+		if (checkSwitch(argv[i]) && (argv[i][1] != 0) && (strchr("CcEeGgMmYy", argv[i][1]) != NULL))
+			needed = true;
+	}
+
+	if (!needed || !PicFuncs.DevFile.Families[PicFuncs.ActiveFamily].PartDetect
+		|| (expectedID == 0) || (expectedID == noDeviceID))
+		return true;	// nothing to check, or the part has no device ID
+
+	unsigned int deviceID = PicFuncs.ReadDeviceID();
+
+	if ((deviceID == 0) || (deviceID == noDeviceID))
+	{ // data line stuck low or high
+		printf("No device found. (device ID reads as %04X, expected %04X for %s)\n", deviceID, expectedID,
+			PicFuncs.DevFile.PartsList[PicFuncs.ActivePart].PartName);
+		printf("Check the connections and power of the target.\n");
+		fflush(stdout);
+		ReturnCode = AUTODETECT_FAILED;
+		return false;
+	}
+	if (deviceID != expectedID)
+	{
+		printf("!WARNING! Device ID is %04X, expected %04X for %s\n", deviceID, expectedID,
+			PicFuncs.DevFile.PartsList[PicFuncs.ActivePart].PartName);
+		fflush(stdout);
+	}
+	return true;
+}
+
 bool Ccmd_app::priority2Args(int argc, _TCHAR* argv[])
 {	// returns false if any command has an error.
 
@@ -1100,6 +1140,9 @@ bool Ccmd_app::priority2Args(int argc, _TCHAR* argv[])
 
 	// Prep PICkit 2 (set Vdd, vpp, download scripts)
 	PicFuncs.PrepPICkit2();
+
+	if (!checkTargetPresent(argc, argv))
+		return false;
 
 	for (i = 1; i < argc; i++)
 	{

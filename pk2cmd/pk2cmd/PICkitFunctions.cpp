@@ -2737,8 +2737,8 @@ bool CPICkitFunctions::ReadPICkitVoltages(float* vdd, float* vpp)
                 return true;
             } else if (m_Driver.type() == Pickit3) {
                 //TODO if firmware is changed to handle more accurate voltage steps, change this too
-                *vpp = (float)((Usb_read_array[0] * 256) + Usb_read_array[1]) * 0.125f;
-                *vdd = (float)((Usb_read_array[2] * 256) + Usb_read_array[3]) * 0.125f;
+                *vpp = (float)((Usb_read_array[1] * 256) + Usb_read_array[0]) * 0.125f;
+                *vdd = (float)((Usb_read_array[3] * 256) + Usb_read_array[2]) * 0.125f;
                 return true;
             }
         }

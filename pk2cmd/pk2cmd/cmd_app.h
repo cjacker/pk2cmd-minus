@@ -50,6 +50,7 @@ protected:
 	bool detectSpecificFamily(_TCHAR* idString, int argc, _TCHAR* argv[]);
 	bool priority1Args(int argc, _TCHAR* argv[], bool preserveArgs);
 	bool checkArgsForBlankCheck(int argc, _TCHAR* argv[]);
+	bool checkTargetPresent(int argc, _TCHAR* argv[]);
 	bool priority2Args(int argc, _TCHAR* argv[]);
 	bool priority3Args(int argc, _TCHAR* argv[]);
 	bool priority4Args(int argc, _TCHAR* argv[]);
